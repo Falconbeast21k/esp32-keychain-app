@@ -1,5 +1,7 @@
 package com.keychain.app
 
+import android.app.Activity
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.media.AudioManager
@@ -8,35 +10,40 @@ import android.media.RingtoneManager
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
+import android.speech.RecognizerIntent
 import android.view.KeyEvent
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import java.io.BufferedReader
 import java.io.InputStreamReader
-import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
-import java.net.URL
-import java.net.URLEncoder
+import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Locale
 import kotlin.concurrent.thread
 
 class MainActivity : AppCompatActivity() {
 
     private companion object {
-        const val PREFS_NAME = "keychain_prefs"
-        const val KEY_ESP_IP = "esp_ip"
-        const val DEFAULT_ESP_IP = "192.168.29.35"
         const val SERVER_PORT = 8080
+        val DESKY_JOKES = listOf(
+            "Why 6 scared 7? 789!",
+            "ESP32? More like BEST!",
+            "I byte, never bark!",
+            "No bugs, just feats!"
+        )
     }
 
     private lateinit var phoneIpView: TextView
+    private lateinit var syncStatusView: TextView
     private lateinit var espIpInput: EditText
     private lateinit var deskyMsgInput: EditText
     private lateinit var statusText: TextView
@@ -45,12 +52,31 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var serverRunning = true
     private var activeRingtone: Ringtone? = null
+    private var jokeIndex = 0
+
+    private val speechLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val spoken = result.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+                ?.trim()
+                .orEmpty()
+            if (spoken.isNotEmpty()) {
+                handleDeskyPrompt(spoken)
+            } else {
+                sendDeskyState("IDLE", "No speech heard")
+            }
+        } else {
+            sendDeskyState("IDLE", "Hi! Ask me")
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val savedIp = prefs.getString(KEY_ESP_IP, DEFAULT_ESP_IP) ?: DEFAULT_ESP_IP
+        val savedIp = KeychainHttp.getSavedEspIp(this)
 
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -62,8 +88,13 @@ class MainActivity : AppCompatActivity() {
             textSize = 15f
         }
 
+        syncStatusView = TextView(this).apply {
+            textSize = 14f
+            setPadding(0, 8, 0, 12)
+        }
+
         espIpInput = EditText(this).apply {
-            hint = "ESP32 IP (e.g. $DEFAULT_ESP_IP)"
+            hint = "ESP32 IP (e.g. ${KeychainHttp.DEFAULT_ESP_IP})"
             setSingleLine(true)
             setText(savedIp)
         }
@@ -77,16 +108,7 @@ class MainActivity : AppCompatActivity() {
 
         val btnSyncClock = Button(this).apply {
             text = "Sync Clock & Date to Keychain"
-            setOnClickListener {
-                val cal = Calendar.getInstance()
-                val h = cal.get(Calendar.HOUR_OF_DAY)
-                val m = cal.get(Calendar.MINUTE)
-                val s = cal.get(Calendar.SECOND)
-                val d = cal.get(Calendar.DAY_OF_MONTH)
-                val mo = cal.get(Calendar.MONTH) + 1
-                val y = cal.get(Calendar.YEAR)
-                sendToEsp("/clock?h=$h&m=$m&s=$s&d=$d&mo=$mo&y=$y")
-            }
+            setOnClickListener { syncClockToEsp() }
         }
 
         deskyMsgInput = EditText(this).apply {
@@ -98,9 +120,15 @@ class MainActivity : AppCompatActivity() {
         val btnDesky = Button(this).apply {
             text = "Send Desky Message"
             setOnClickListener {
-                val msg = encodeParam(deskyMsgInput.text.toString())
-                sendToEsp("/desky?state=TALKING&msg=$msg")
+                val raw = deskyMsgInput.text.toString().trim()
+                val msg = if (raw.isEmpty()) "Hello Lucky" else raw
+                sendDeskyState("TALKING", msg)
             }
+        }
+
+        val btnDeskyVoice = Button(this).apply {
+            text = "Ask Desky (Voice)"
+            setOnClickListener { launchDeskyVoice() }
         }
 
         val btnFind = Button(this).apply {
@@ -116,7 +144,7 @@ class MainActivity : AppCompatActivity() {
         val btnTestTrack = Button(this).apply {
             text = "Send Test Track"
             setOnClickListener {
-                val title = encodeParam("Blinding Lights")
+                val title = KeychainHttp.encodeParam("Blinding Lights")
                 sendToEsp("/meta?title=$title&pos=45&dur=200")
             }
         }
@@ -127,11 +155,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         layout.addView(phoneIpView)
+        layout.addView(syncStatusView)
         layout.addView(espIpInput)
         layout.addView(btnMusicPerm)
         layout.addView(btnSyncClock)
         layout.addView(deskyMsgInput)
         layout.addView(btnDesky)
+        layout.addView(btnDeskyVoice)
         layout.addView(btnFind)
         layout.addView(btnStopRing)
         layout.addView(btnTestTrack)
@@ -144,47 +174,148 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         phoneIpView.text = "Phone IP (put in ESP32): ${getLocalIpAddress()}:$SERVER_PORT"
+        val enabled = isMusicSyncEnabled()
+        syncStatusView.text = if (enabled) {
+            "Auto Music Sync: ON (${MediaSyncService.currentTrackTitle})"
+        } else {
+            "Auto Music Sync: OFF (tap button below)"
+        }
     }
 
-    private fun encodeParam(value: String): String {
-        return URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+    override fun onPause() {
+        KeychainHttp.saveEspIp(this, espIpInput.text.toString())
+        super.onPause()
     }
 
-    private fun normalizeHost(raw: String): String {
-        return raw.trim()
-            .removePrefix("http://")
-            .removePrefix("https://")
-            .trimEnd('/')
+    private fun isMusicSyncEnabled(): Boolean {
+        val enabledListeners = Settings.Secure.getString(
+            contentResolver,
+            "enabled_notification_listeners"
+        ) ?: return false
+        val serviceName = ComponentName(this, MediaSyncService::class.java).flattenToString()
+        return enabledListeners.contains(serviceName)
     }
 
-    private fun sendToEsp(path: String) {
-        val ip = normalizeHost(espIpInput.text.toString())
+    private fun syncClockToEsp() {
+        val cal = Calendar.getInstance()
+        val h = cal.get(Calendar.HOUR_OF_DAY)
+        val m = cal.get(Calendar.MINUTE)
+        val s = cal.get(Calendar.SECOND)
+        val d = cal.get(Calendar.DAY_OF_MONTH)
+        val mo = cal.get(Calendar.MONTH) + 1
+        val y = cal.get(Calendar.YEAR)
+        sendToEsp("/clock?h=$h&m=$m&s=$s&d=$d&mo=$mo&y=$y")
+    }
+
+    private fun sendDeskyState(state: String, msg: String) {
+        val clean = msg.replace(Regex("\\s+"), " ").trim().take(21)
+        val encoded = KeychainHttp.encodeParam(clean)
+        sendToEsp("/desky?state=$state&msg=$encoded")
+    }
+
+    private fun launchDeskyVoice() {
+        sendDeskyState("LISTENING", "Listening...")
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            try {
+                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(
+                        RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                        RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                    )
+                    putExtra(RecognizerIntent.EXTRA_PROMPT, "Talk to Desky")
+                }
+                speechLauncher.launch(intent)
+            } catch (_: Exception) {
+                sendDeskyState("TALKING", "Mic unavailable")
+                updateStatus("Voice recognizer unavailable on this device")
+            }
+        }
+    }
+
+    private fun handleDeskyPrompt(spoken: String) {
+        val lower = spoken.lowercase(Locale.US)
+        val ip = KeychainHttp.saveEspIp(this, espIpInput.text.toString())
+        val reply = when {
+            "time" in lower -> SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Calendar.getInstance().time)
+            "date" in lower || "day" in lower -> SimpleDateFormat("EEE dd MMM", Locale.getDefault()).format(Calendar.getInstance().time)
+            "sync" in lower || "clock" in lower -> {
+                syncClockToEsp()
+                "Clock synced!"
+            }
+            "next" in lower || "skip" in lower -> {
+                triggerMediaCommand("next")
+                "Next track!"
+            }
+            "prev" in lower || "previous" in lower || "back" in lower -> {
+                triggerMediaCommand("prev")
+                "Previous track!"
+            }
+            "play" in lower || "pause" in lower || "stop music" in lower -> {
+                triggerMediaCommand("play")
+                "Toggled music!"
+            }
+            "song" in lower || "track" in lower || "playing" in lower -> {
+                MediaSyncService.currentTrackTitle.take(21)
+            }
+            "find" in lower || "ring" in lower -> {
+                sendToEsp("/find")
+                "Ringing keychain!"
+            }
+            "joke" in lower -> {
+                val joke = DESKY_JOKES[jokeIndex % DESKY_JOKES.size]
+                jokeIndex++
+                joke
+            }
+            "hello" in lower || "hi" in lower || "hey" in lower -> "Hi Lucky!"
+            "who are you" in lower || "name" in lower -> "I am Desky!"
+            else -> spoken.take(21)
+        }
+
+        updateStatus("Desky heard \"$spoken\" -> \"$reply\"")
         if (ip.isEmpty()) {
             updateStatus("Error: Please enter the ESP32 IP address")
             return
         }
 
-        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_ESP_IP, ip)
-            .apply()
+        thread {
+            try {
+                KeychainHttp.sendGet(ip, "/desky?state=THINKING&msg=${KeychainHttp.encodeParam("Thinking...")}")
+                Thread.sleep(250)
+            } catch (_: Exception) {}
+            try {
+                val cleanReply = reply.replace(Regex("\\s+"), " ").trim().take(21)
+                KeychainHttp.sendGet(ip, "/desky?state=TALKING&msg=${KeychainHttp.encodeParam(cleanReply)}")
+            } catch (e: Exception) {
+                updateStatus("Error: ${e.message ?: "Desky send failed"}")
+            }
+        }
+    }
+
+    private fun triggerMediaCommand(cmd: String) {
+        if (MediaSyncService.dispatchMediaAction(cmd)) return
+        val keyCode = when (cmd) {
+            "play" -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+            "next" -> KeyEvent.KEYCODE_MEDIA_NEXT
+            "prev" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+            else -> return
+        }
+        sendMediaKey(keyCode)
+    }
+
+    private fun sendToEsp(path: String) {
+        val ip = KeychainHttp.saveEspIp(this, espIpInput.text.toString())
+        if (ip.isEmpty()) {
+            updateStatus("Error: Please enter the ESP32 IP address")
+            return
+        }
 
         thread {
-            var conn: HttpURLConnection? = null
             try {
-                conn = (URL("http://$ip$path").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 2500
-                    readTimeout = 2500
-                }
-                val code = conn.responseCode
-                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                stream?.use { it.readBytes() }
+                val code = KeychainHttp.sendGet(ip, path)
                 updateStatus("Sent $path -> HTTP $code")
             } catch (e: Exception) {
                 updateStatus("Error: ${e.message ?: "Request failed"}")
-            } finally {
-                conn?.disconnect()
             }
         }
     }
@@ -238,15 +369,15 @@ class MainActivity : AppCompatActivity() {
         val target = reqLine.split(" ").getOrNull(1) ?: return
         when {
             target.startsWith("/media?cmd=play") -> {
-                sendMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+                triggerMediaCommand("play")
                 updateStatus("Keychain -> Play/Pause")
             }
             target.startsWith("/media?cmd=next") -> {
-                sendMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT)
+                triggerMediaCommand("next")
                 updateStatus("Keychain -> Next Track")
             }
             target.startsWith("/media?cmd=prev") -> {
-                sendMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+                triggerMediaCommand("prev")
                 updateStatus("Keychain -> Prev Track")
             }
             target.startsWith("/find") -> {
@@ -255,6 +386,7 @@ class MainActivity : AppCompatActivity() {
             }
             target.startsWith("/desky_listen") -> {
                 updateStatus("Keychain -> Desky Listen triggered")
+                launchDeskyVoice()
             }
         }
     }
@@ -304,7 +436,7 @@ class MainActivity : AppCompatActivity() {
             val candidates = mutableListOf<Pair<Int, String>>()
             for (intf in interfaces) {
                 if (!intf.isUp || intf.isLoopback || intf.isVirtual) continue
-                val name = intf.name.lowercase()
+                val name = intf.name.lowercase(Locale.US)
                 for (addr in intf.inetAddresses) {
                     if (addr.isLoopbackAddress || addr !is Inet4Address) continue
                     val host = addr.hostAddress ?: continue
