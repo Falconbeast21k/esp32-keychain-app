@@ -1,11 +1,13 @@
 package com.keychain.app
 
 import android.content.Context
+import android.content.Intent
 import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.Settings
 import android.view.KeyEvent
 import android.widget.Button
 import android.widget.EditText
@@ -66,14 +68,24 @@ class MainActivity : AppCompatActivity() {
             setText(savedIp)
         }
 
+        val btnMusicPerm = Button(this).apply {
+            text = "Enable Auto Music Sync Permission"
+            setOnClickListener {
+                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            }
+        }
+
         val btnSyncClock = Button(this).apply {
-            text = "Sync Clock to Keychain"
+            text = "Sync Clock & Date to Keychain"
             setOnClickListener {
                 val cal = Calendar.getInstance()
                 val h = cal.get(Calendar.HOUR_OF_DAY)
                 val m = cal.get(Calendar.MINUTE)
                 val s = cal.get(Calendar.SECOND)
-                sendToEsp("/clock?h=$h&m=$m&s=$s")
+                val d = cal.get(Calendar.DAY_OF_MONTH)
+                val mo = cal.get(Calendar.MONTH) + 1
+                val y = cal.get(Calendar.YEAR)
+                sendToEsp("/clock?h=$h&m=$m&s=$s&d=$d&mo=$mo&y=$y")
             }
         }
 
@@ -116,6 +128,7 @@ class MainActivity : AppCompatActivity() {
 
         layout.addView(phoneIpView)
         layout.addView(espIpInput)
+        layout.addView(btnMusicPerm)
         layout.addView(btnSyncClock)
         layout.addView(deskyMsgInput)
         layout.addView(btnDesky)
